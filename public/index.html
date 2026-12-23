@@ -1,0 +1,383 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>JobPilot — Local AI Job Agent</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="7" width="18" height="13" rx="2.5"></rect>
+            <path d="M9 7V5.5A1.5 1.5 0 0 1 10.5 4h3A1.5 1.5 0 0 1 15 5.5V7"></path>
+            <path d="M3 12h18"></path>
+            <path d="M10 12v2h4v-2"></path>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-name">JobPilot</div>
+          <div class="brand-sub">Local AI job agent</div>
+        </div>
+      </div>
+
+      <nav class="nav" aria-label="Main navigation">
+        <button class="nav-item active" data-view="run">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"></path><path d="m13 6 6 6-6 6"></path></svg>
+          <span>Run agent</span>
+        </button>
+        <button class="nav-item" data-view="profile">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"></circle><path d="M4 20c0-3.3 3.6-6 8-6s8 2.7 8 6"></path></svg>
+          <span>Profile &amp; resume</span>
+        </button>
+        <button class="nav-item" data-view="applications">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13"></path><path d="M8 12h13"></path><path d="M8 18h13"></path><path d="M3.5 6h.01"></path><path d="M3.5 12h.01"></path><path d="M3.5 18h.01"></path></svg>
+          <span>Applications</span>
+          <span class="nav-count" id="app-count">0</span>
+        </button>
+        <button class="nav-item" data-view="settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.65 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.01A1.7 1.7 0 0 0 10.05 3.1V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.01c.24.68.86 1.15 1.56 1.16H21a2 2 0 1 1 0 4h-.09A1.7 1.7 0 0 0 19.4 15z"></path></svg>
+          <span>Settings</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-foot">
+        <a class="local-badge" href="/dashboard" target="_blank" rel="noopener" style="text-decoration:none;margin-bottom:8px"><span class="dot"></span> Daily dashboard (htmx)</a>
+        <div class="local-badge"><span class="dot"></span> Local only · kavyansh WSL</div>
+        <div class="sidebar-meta" id="server-meta">Connecting…</div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-copy">
+          <h1 id="view-title">Run agent</h1>
+          <p id="view-subtitle">Find relevant jobs, score fit with your local model, and apply with your logged-in browser session.</p>
+        </div>
+        <div class="status-pills">
+          <div class="pill" id="pill-llm" title="Local Ollama model">
+            <span class="dot"></span><span class="pill-label" id="pill-llm-text">Model</span>
+          </div>
+          <div class="pill" id="pill-browser" title="Browser session">
+            <span class="dot"></span><span class="pill-label" id="pill-browser-text">Browser</span>
+          </div>
+          <div class="pill" id="pill-profile" title="Profile completeness">
+            <span class="dot"></span><span class="pill-label" id="pill-profile-text">Profile</span>
+          </div>
+        </div>
+      </header>
+
+      <div id="toast" class="toast hidden" role="status"></div>
+
+      <!-- RUN VIEW -->
+      <section class="view" id="view-run">
+        <div id="setup-banner" class="setup-banner hidden"></div>
+
+        <div class="run-grid">
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>New run</h2>
+                <p class="card-sub">Search, evaluate and apply in one guided pass.</p>
+              </div>
+              <span class="chip" id="run-model-chip">Local model</span>
+            </div>
+            <form id="run-form" class="form-grid" autocomplete="off">
+              <label class="field span-2">
+                <span>Role keywords</span>
+                <input id="run-keywords" type="text" placeholder="e.g. Senior Software Engineer" />
+              </label>
+              <label class="field">
+                <span>Location</span>
+                <input id="run-location" type="text" placeholder="e.g. Bangalore, India" />
+              </label>
+              <div class="field">
+                <span>Platforms</span>
+                <div class="check-row">
+                  <label class="check-pill"><input id="run-linkedin" type="checkbox" /> LinkedIn</label>
+                  <label class="check-pill"><input id="run-naukri" type="checkbox" /> Naukri</label>
+                  <label class="check-pill"><input id="run-indeed" type="checkbox" /> Indeed</label>
+                </div>
+              </div>
+              <label class="field">
+                <span>Max jobs per platform</span>
+                <input id="run-max" type="number" min="1" max="30" value="5" />
+              </label>
+              <label class="field">
+                <span>Minimum match score</span>
+                <div class="range-row">
+                  <input id="run-min-score" type="range" min="0" max="100" step="5" value="65" />
+                  <output id="run-min-score-val">65</output>
+                </div>
+              </label>
+              <label class="field span-2">
+                <span>Apply mode</span>
+                <select id="run-mode">
+                  <option value="auto">Auto-submit matched applications (default)</option>
+                  <option value="review">Review before submit</option>
+                  <option value="prepare">Prepare &amp; match only — no submissions</option>
+                </select>
+                <small class="hint" id="run-mode-hint">Matched applications are filled and submitted automatically without pausing at the final gate.</small>
+              </label>
+              <div class="check-row span-2">
+                <label class="check"><input id="run-remote" type="checkbox" /> Remote jobs only (LinkedIn filter)</label>
+                <label class="check"><input id="run-easy" type="checkbox" checked /> Easy Apply only on LinkedIn</label>
+              </div>
+              <div class="form-actions span-2">
+                <button type="submit" class="btn primary" id="start-run-btn">Start run</button>
+                <button type="button" class="btn danger hidden" id="stop-run-btn">Stop run</button>
+                <span class="hint" id="run-form-hint"></span>
+              </div>
+            </form>
+          </section>
+
+          <section class="card active-card">
+            <div class="card-head">
+              <div>
+                <h2>Active run</h2>
+                <p class="card-sub">Live progress, approvals and log.</p>
+              </div>
+              <span class="run-status idle" id="active-run-status">Idle</span>
+            </div>
+            <div id="active-run-empty" class="empty-state">
+              No active run. Configure your search and start when you are ready.
+            </div>
+            <div id="active-run-body" class="hidden">
+              <div class="run-meta" id="active-run-meta"></div>
+              <div class="stats-grid" id="run-stats"></div>
+              <div id="interaction-panel" class="interaction hidden"></div>
+              <div class="log-panel">
+                <div class="log-head"><span>Live log</span><span class="log-count" id="log-count"></span></div>
+                <div id="log-list" class="log-list"></div>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Jobs</h2>
+              <p class="card-sub">Match scores, cover notes and application status.</p>
+            </div>
+            <div class="card-tools"><span class="hint" id="jobs-summary"></span></div>
+          </div>
+          <div id="jobs-list" class="jobs-list">
+            <div class="empty-state">Jobs will appear here once a run starts.</div>
+          </div>
+        </section>
+      </section>
+
+      <!-- PROFILE VIEW -->
+      <section class="view hidden" id="view-profile">
+        <div class="profile-grid">
+          <section class="card resume-card">
+            <div class="card-head">
+              <div>
+                <h2>Resume</h2>
+                <p class="card-sub">Uploaded only to LinkedIn/Naukri when an application asks for it. Stored locally.</p>
+              </div>
+              <span class="chip" id="resume-chip">No file</span>
+            </div>
+            <div class="resume-current" id="resume-current">No resume uploaded yet.</div>
+            <label class="upload-box" for="resume-file">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 16V4"></path><path d="m7 9 5-5 5 5"></path><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"></path></svg>
+              <span>Choose PDF, DOC or DOCX resume</span>
+              <input id="resume-file" type="file" accept=".pdf,.doc,.docx,.rtf,.txt" />
+            </label>
+            <div class="resume-meta" id="resume-meta"></div>
+          </section>
+
+          <section class="card profile-progress">
+            <div class="card-head">
+              <div>
+                <h2>Profile readiness</h2>
+                <p class="card-sub">Used to score fit, answer screening questions and tailor cover notes.</p>
+              </div>
+              <span class="chip" id="profile-percent">0%</span>
+            </div>
+            <div class="progress-bar"><div id="profile-progress-fill"></div></div>
+            <div id="profile-missing" class="missing-list"></div>
+            <p class="hint">Everything stays in your local data folder (<code>./data</code>) on this machine and is sent only to your local Ollama model and the job site you apply on.</p>
+          </section>
+        </div>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Personal details</h2>
+              <p class="card-sub">Keep this accurate — the agent only answers from these facts.</p>
+            </div>
+          </div>
+          <div class="form-grid">
+            <label class="field"><span>Full name</span><input data-profile-key="fullName" type="text" /></label>
+            <label class="field"><span>First name</span><input data-profile-key="firstName" type="text" /></label>
+            <label class="field"><span>Last name</span><input data-profile-key="lastName" type="text" /></label>
+            <label class="field"><span>Email</span><input data-profile-key="email" type="email" /></label>
+            <label class="field"><span>Phone</span><input data-profile-key="phone" type="tel" /></label>
+            <label class="field"><span>Current location</span><input data-profile-key="location" type="text" placeholder="City, State, Country" /></label>
+            <label class="field"><span>Address</span><input data-profile-key="address" type="text" /></label>
+            <label class="field"><span>City</span><input data-profile-key="city" type="text" /></label>
+            <label class="field"><span>Postal code</span><input data-profile-key="postalCode" type="text" /></label>
+            <label class="field"><span>Country</span><input data-profile-key="country" type="text" /></label>
+            <label class="field"><span>LinkedIn URL</span><input data-profile-key="linkedinUrl" type="url" /></label>
+            <label class="field"><span>GitHub URL</span><input data-profile-key="githubUrl" type="url" /></label>
+            <label class="field"><span>Portfolio / website</span><input data-profile-key="portfolioUrl" type="url" /></label>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Professional details</h2>
+              <p class="card-sub">Used in application forms (CTC, notice period, work authorization).</p>
+            </div>
+          </div>
+          <div class="form-grid">
+            <label class="field"><span>Current title</span><input data-profile-key="currentTitle" type="text" /></label>
+            <label class="field"><span>Current company</span><input data-profile-key="currentCompany" type="text" /></label>
+            <label class="field"><span>Total experience (years)</span><input data-profile-key="totalExperienceYears" type="text" placeholder="e.g. 7" /></label>
+            <label class="field"><span>Current CTC</span><input data-profile-key="currentCtc" type="text" placeholder="e.g. 18 LPA" /></label>
+            <label class="field"><span>Expected CTC</span><input data-profile-key="expectedCtc" type="text" placeholder="e.g. 24 LPA" /></label>
+            <label class="field"><span>Notice period (days)</span><input data-profile-key="noticePeriodDays" type="text" placeholder="e.g. 30" /></label>
+            <label class="field"><span>Work authorization</span><input data-profile-key="workAuthorization" type="text" placeholder="Yes" /></label>
+            <label class="field"><span>Requires sponsorship</span><input data-profile-key="requiresSponsorship" type="text" placeholder="No" /></label>
+            <label class="field"><span>Willing to relocate</span><input data-profile-key="willingToRelocate" type="text" placeholder="Yes" /></label>
+            <label class="field"><span>Availability / start date</span><input data-profile-key="availability" type="text" placeholder="e.g. 30 days" /></label>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Matching context</h2>
+              <p class="card-sub">The richer this is, the better the local model scores jobs and writes cover notes.</p>
+            </div>
+          </div>
+          <div class="form-grid">
+            <label class="field span-2"><span>Skills</span><textarea data-profile-key="skills" rows="3" placeholder="e.g. TypeScript, React, Node.js, Python, PostgreSQL, AWS, system design"></textarea></label>
+            <label class="field span-2"><span>Professional summary</span><textarea data-profile-key="summary" rows="4" placeholder="Short summary of your experience, strengths and what you want next."></textarea></label>
+            <label class="field span-2"><span>Resume text (optional)</span><textarea data-profile-key="resumeText" rows="6" placeholder="Paste your resume text here so the local model can reason over exact experience."></textarea></label>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Screening answers</h2>
+              <p class="card-sub">Saved answers for recurring questions (notice period, visa, shift, relocation, etc.). Matched by keywords.</p>
+            </div>
+            <button type="button" class="btn ghost" id="add-answer-btn">Add answer</button>
+          </div>
+          <div id="screening-answers" class="screening-list"></div>
+          <div class="form-actions">
+            <button type="button" class="btn primary" id="save-profile-btn">Save profile</button>
+            <span class="hint" id="profile-save-hint"></span>
+          </div>
+        </section>
+      </section>
+
+      <!-- APPLICATIONS VIEW -->
+      <section class="view hidden" id="view-applications">
+        <section class="card">
+          <div class="card-head">
+            <div>
+              <h2>Application history</h2>
+              <p class="card-sub">Every apply attempt, with verification status and screenshots when available.</p>
+            </div>
+            <div class="card-tools"><span class="hint" id="applications-summary"></span></div>
+          </div>
+          <div id="applications-list" class="applications-list"><div class="empty-state">No applications yet.</div></div>
+        </section>
+      </section>
+
+      <!-- SETTINGS VIEW -->
+      <section class="view hidden" id="view-settings">
+        <div class="settings-grid">
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>Local LLM</h2>
+                <p class="card-sub">Ollama on this laptop. Nothing is sent to a cloud model.</p>
+              </div>
+              <span class="chip" id="ollama-chip">Ollama</span>
+            </div>
+            <div class="form-grid">
+              <label class="field span-2">
+                <span>Model</span>
+                <select id="set-model"></select>
+                <small class="hint">Recommended: qwen2.5:7b for speed, qwen2.5:14b for deeper matching.</small>
+              </label>
+              <label class="field span-2">
+                <span>Ollama URL</span>
+                <input id="set-ollama-url" type="url" placeholder="http://127.0.0.1:11434" />
+              </label>
+              <div class="form-actions span-2">
+                <button type="button" class="btn primary" id="save-llm-btn">Save LLM settings</button>
+                <button type="button" class="btn ghost" id="refresh-models-btn">Refresh models</button>
+                <button type="button" class="btn ghost" id="warmup-btn">Warm up model</button>
+                <button type="button" class="btn ghost" id="use-llm-btn">Use for next run</button>
+              </div>
+            </div>
+            <div class="inline-status" id="warmup-status"></div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>Browser logins</h2>
+                <p class="card-sub">Sign in once in the visible Edge/Chromium window; the agent reuses that profile.</p>
+              </div>
+              <span class="chip" id="browser-chip">Browser</span>
+            </div>
+            <div class="button-row">
+              <button type="button" class="btn primary" id="open-linkedin-btn">Open LinkedIn login</button>
+              <button type="button" class="btn primary" id="open-naukri-btn">Open Naukri login</button>
+              <button type="button" class="btn primary" id="open-indeed-btn">Open Indeed login</button>
+            </div>
+            <div class="button-row">
+              <button type="button" class="btn ghost" id="check-login-btn">Check login status</button>
+              <button type="button" class="btn ghost" id="close-browser-btn">Close browser</button>
+            </div>
+            <div id="login-status" class="login-status"></div>
+            <p class="hint">The browser opens on this laptop's desktop (WSLg). Log in manually, complete any OTP/CAPTCHA yourself, then leave the window open or close it — the profile persists on disk.</p>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>How the agent stays safe</h2>
+              </div>
+            </div>
+            <ul class="info-list">
+              <li>Never stores your LinkedIn, Naukri or Indeed password; it uses the Edge/Chromium profile you sign into.</li>
+              <li>Never bypasses CAPTCHAs, OTPs, 2FA or security checks — it pauses and flags the job instead.</li>
+              <li>Auto-submit is the default: matched applications are submitted without stopping at an approval gate. You can still select Review mode explicitly.</li>
+              <li>Only uses facts from your profile and resume to answer questions and write cover notes, with the local model generating screening answers from your profile.</li>
+              <li>Paces applications with a delay and caps each run to avoid rapid-fire activity.</li>
+            </ul>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <div>
+                <h2>Local data</h2>
+                <p class="card-sub">Profile, resume, browser profile, screenshots and job history stay on this machine.</p>
+              </div>
+            </div>
+            <div class="data-line"><span>Data folder</span><code id="data-dir">—</code></div>
+            <div class="button-row">
+              <button type="button" class="btn danger" id="clear-history-btn">Clear job history</button>
+            </div>
+            <p class="hint">Clear job history resets jobs, applications and runs. It keeps your profile, resume and browser logins.</p>
+          </section>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
