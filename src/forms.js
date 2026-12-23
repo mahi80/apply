@@ -1,5 +1,5 @@
 import { cleanText, normalizeText } from './util.js'
-import { answerFormFields } from './llm.js'
+import { answerFormFields, planPageAction } from './llm.js'
 import { LoginRequiredError } from './browser.js'
 import { ManualActionError, UserSkippedJob, RunStoppedError } from './errors.js'
 
@@ -16,10 +16,65 @@ export async function detectManualBlock(page) {
   if (/\/checkpoint|\/challenge|\/captcha|\/authwall/i.test(url)) {
     return { blocked: true, reason: 'The site opened a security or login wall.' }
   }
-  if (/verify you are human|security verification|solve the captcha|enter the characters|type (the )?(text|characters) (below|shown|in the image)|captcha cannot be empty|enter (the )?captcha|load new captcha|i['’]?m not a robot|unusual activity|confirm you.{0,3}re not a robot|two-factor authentication|enter the verification code|enter otp/i.test(text)) {
+  if (/verify you are human|security verification|solve the captcha|enter the characters|type (the )?(text|characters) (below|shown|in the image)|captcha cannot be empty|enter (the )?captcha|load new captcha|i['’]?m not a robot|unusual activity|confirm you.{0,3}re not a robot|two-factor authentication|enter the verification code|enter otp|verify your identity|access denied|request blocked|too many requests|rate limit exceeded|checking your browser/i.test(text)) {
     return { blocked: true, reason: 'The site is asking for a CAPTCHA, OTP or security verification.' }
   }
   return { blocked: false, reason: '' }
+}
+
+export async function dismissObstructions(page, log = () => {}) {
+  const marked = await page.evaluate(() => {
+    const clean = (value) => String(value ?? '').replace(/\s+/g, ' ').trim()
+    const visible = (el) => {
+      if (!el) return false
+      const rect = el.getBoundingClientRect()
+      if (rect.width === 0 && rect.height === 0) return false
+      const style = window.getComputedStyle(el)
+      return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0'
+    }
+    document.querySelectorAll('[data-ja-dismiss]').forEach((el) => el.removeAttribute('data-ja-dismiss'))
+    const bannerSelectors = [
+      '[id*="cookie" i]', '[class*="cookie" i]', '[id*="consent" i]', '[class*="consent" i]',
+      '[aria-label*="cookie" i]', '[aria-label*="consent" i]', '[class*="privacy-banner" i]',
+      '[class*="gdpr" i]', '[id*="gdpr" i]', '[role="dialog"]', '[aria-modal="true"]', '.modal', '[class*="banner" i]'
+    ]
+    const containers = []
+    const seen = new Set()
+    for (const selector of bannerSelectors) {
+      for (const el of document.querySelectorAll(selector)) {
+        if (seen.has(el) || !visible(el)) continue
+        seen.add(el)
+        containers.push(el)
+      }
+    }
+    const acceptRe = /^(accept|accept( all)?( cookies)?|allow( all)?( cookies)?|i agree( to all)?|agree( and continue)?|yes,? i agree|got it|understood|ok(ay)?|close|dismiss|allow essential( only)?|continue with essential only)$/i
+    for (const container of containers.reverse()) {
+      const text = clean(container.innerText).slice(0, 600)
+      const isCookie = /cookie|consent|privacy preference|gdpr|tracking technologies/i.test(text)
+      const isPromo = /newsletter|subscribe|special offer|promotion|don't miss|sign up for updates/i.test(text)
+      const hasAppForm = Boolean(container.querySelector('input[type="file"], textarea')) || container.querySelectorAll('input:not([type="hidden"])').length > 3
+      if (!isCookie && (hasAppForm || !isPromo)) continue
+      const buttons = [...container.querySelectorAll('button, [role="button"], input[type="button"], input[type="submit"], a')].filter(visible)
+      let choice = buttons.find((el) => acceptRe.test(clean(el.innerText || el.value || el.getAttribute('aria-label') || '')))
+      if (!choice && (isCookie || isPromo)) {
+        choice = buttons.find((el) => /^(close|dismiss|no thanks|not now|×|x)$/i.test(clean(el.innerText || el.getAttribute('aria-label') || '')))
+      }
+      if (choice) {
+        choice.setAttribute('data-ja-dismiss', '1')
+        return { text: clean(choice.innerText || choice.value || choice.getAttribute('aria-label') || 'close'), cookie: isCookie }
+      }
+    }
+    return null
+  }).catch(() => null)
+  if (!marked) return false
+  const locator = page.locator('[data-ja-dismiss="1"]').first()
+  await locator.scrollIntoViewIfNeeded().catch(() => undefined)
+  await locator.click({ timeout: 4000 }).catch(async () => {
+    await locator.evaluate((el) => el.click()).catch(() => undefined)
+  })
+  await page.waitForTimeout(500).catch(() => undefined)
+  log(`Dismissed ${marked.cookie ? 'cookie/consent' : 'promotional'} overlay ("${marked.text}").`)
+  return true
 }
 
 async function loginGateInfo(page) {
@@ -39,16 +94,16 @@ async function loginGateInfo(page) {
     const ssoNodes = [...document.querySelectorAll('button, a, [role="button"], input[type="submit"], input[type="button"]')]
       .filter(visible)
       .map((el) => ({ el, text: clean(el.innerText || el.value || el.getAttribute('aria-label') || '') }))
-      .filter(({ text }) => text.length <= 70 && (/(sign in|sign up|continue|log in|login) with google/i.test(text) || /^google$/i.test(text)))
+      .filter(({ text }) => text.length <= 70 && (/(sign in|sign up|continue|log in|login) with google/i.test(text) || /(sign in|continue) with gmail/i.test(text) || /sign in using google|google account|^google$/i.test(text)))
     if (ssoNodes.length) ssoNodes[0].el.setAttribute('data-ja-sso', '1')
     const bodyText = clean(document.body?.innerText || '').slice(0, 2500)
     const googleChallenge = onGoogle && /(enter your password|2-step verification|verification code|tap yes|check your phone|confirm your password|try another way)/i.test(bodyText)
-    const loginPrompt = /(sign in to (continue|your account|apply)|log in to (continue|apply)|enter your password|sign in to your account|sign in or create an account|create an account to (continue|apply|view)|join now to apply|create an account to apply)/i.test(bodyText)
+    const loginPrompt = /(sign in to (continue|your account|apply)|log in to (continue|apply)|enter your password|sign in to your account|sign in or create an account|create an account to (continue|apply|view)|join now to apply|create an account to apply|please (sign in|log in) to (continue|apply)|login to apply)/i.test(bodyText)
     const signupPrompt = /(create (?:an |your )?account to (?:continue|apply|view|proceed)|sign up to (?:continue|apply|view|proceed)|register to (?:continue|apply|view|proceed)|new user\? (?:register|sign up))/i.test(bodyText)
     const loginUrl = /(?:^|\/)(login|signin|sign-in|sign_in|auth|sso|account\/login)(?:\/|$|\?)/i.test(location.pathname + location.search)
     const signupUrl = /(?:^|\/)(register|registration|signup|sign-up|sign_up|create-account|join)(?:\/|$|\?)/i.test(location.pathname + location.search)
     const signupCta = [...document.querySelectorAll('button, a, [role="button"]')]
-      .some((el) => visible(el) && /^(create (?:an |your )?account|sign up|register|join now|new user\??)$/i.test(clean(el.innerText || el.getAttribute('aria-label') || '')))
+      .some((el) => visible(el) && /^(create (?:an |your )?account|create account|sign up(?: free)?|register|join now|get started|new user\??)$/i.test(clean(el.innerText || el.getAttribute('aria-label') || '')))
     const dialogOpen = [...document.querySelectorAll('[role="dialog"], .modal, [class*="modal"], [class*="auth"]')].some(visible)
     const signupWall = signupUrl || signupPrompt || (signupCta && dialogOpen && (password || loginPrompt || ssoNodes.length > 0))
     const active = onGoogle || password || googleChallenge || loginPrompt || loginUrl || signupWall
@@ -113,6 +168,35 @@ async function driveGoogleAccount(active, profile) {
         clicked = true
       }
     }
+    if (!clicked && email) {
+      const emailInput = active.locator('input[type="email"], input[name="identifier"], input[autocomplete="username"]').first()
+      if (await emailInput.isVisible().catch(() => false)) {
+        await emailInput.fill(email, { timeout: 5000 }).catch(() => undefined)
+        await active.waitForTimeout(400)
+        const next = active.getByRole('button', { name: /^(next|continue)$/i }).first()
+        if (await next.isVisible().catch(() => false)) {
+          await next.click({ timeout: 5000 }).catch(() => undefined)
+          clicked = true
+        }
+      }
+    }
+    if (!clicked && email) {
+      const useAnother = active.getByText(/use another account/i).first()
+      if (await useAnother.isVisible().catch(() => false)) {
+        await useAnother.click({ timeout: 5000 }).catch(() => undefined)
+        await active.waitForTimeout(900)
+        const emailInput = active.locator('input[type="email"], input[name="identifier"]').first()
+        if (await emailInput.isVisible().catch(() => false)) {
+          await emailInput.fill(email, { timeout: 5000 }).catch(() => undefined)
+          await active.waitForTimeout(300)
+          const next = active.getByRole('button', { name: /^(next|continue)$/i }).first()
+          if (await next.isVisible().catch(() => false)) {
+            await next.click({ timeout: 5000 }).catch(() => undefined)
+            clicked = true
+          }
+        }
+      }
+    }
     if (!clicked) {
       const button = active.getByRole('button', { name: /^(continue|next|allow|confirm|grant access)$/i }).first()
       if (await button.isVisible().catch(() => false)) {
@@ -134,7 +218,7 @@ async function tryGoogleSso(page, { profile, askUser, log, screenshot, job }) {
   let popup = null
   if (!gate.onGoogle && !gate.sso && gate.active) {
     const createAccount = page.locator('button, a, [role="button"]')
-      .filter({ hasText: /^(create (?:an |your )?account|sign up|register|join now|new user\??)$/i })
+      .filter({ hasText: /^(create (?:an |your )?account|create account|sign up(?: free)?|register|join now|get started|new user\??)$/i })
       .first()
     if (await createAccount.isVisible().catch(() => false)) {
       log('Portal needs an account; opening its create-account/sign-up flow to continue with your signed-in Google session...')
@@ -288,6 +372,16 @@ export async function scanFields(page, rootHint = null) {
       if (/\*/.test(rawLabel || '') || /\brequired\b/i.test(rawLabel || '')) return true
       return false
     }
+    const invalidOf = (el) => {
+      if (el.getAttribute('aria-invalid') === 'true') return true
+      try {
+        if (el.matches(':invalid')) return true
+      } catch {}
+      const own = `${typeof el.className === 'string' ? el.className : ''} ${el.getAttribute('data-testid') || ''}`
+      if (/(?:^|[-_ ])(invalid|error|has-error|is-invalid|input-error)/i.test(own)) return true
+      const container = el.closest('.form-group, .form-element, .field, .fb-dash-form-element, .jobs-easy-apply-form-element, [data-test-form-element], .ant-form-item')
+      return Boolean(container && container.querySelector('.error, .error-message, .field-error, .validation-error, [role="alert"], [class*="error" i]'))
+    }
 
     document.querySelectorAll('[data-ja-id]').forEach((el) => el.removeAttribute('data-ja-id'))
     document.querySelectorAll('[data-ja-action]').forEach((el) => el.removeAttribute('data-ja-action'))
@@ -318,7 +412,7 @@ export async function scanFields(page, rootHint = null) {
           if (seen.has(el) || !visible(el)) continue
           seen.add(el)
           if (isSubscriptionForm(el)) continue
-          const inputs = [...el.querySelectorAll('input:not([type="hidden"]), textarea, select')].filter(visible)
+          const inputs = [...el.querySelectorAll('input:not([type="hidden"]), textarea, select, [role="combobox"], [contenteditable="true"]')].filter(visible)
           if (!inputs.length) continue
           let score = inputs.length
           if (el.querySelector('input[type="file"]')) score += 4
@@ -396,31 +490,80 @@ export async function scanFields(page, rootHint = null) {
       })
       const current = options.find((option) => option.checked)?.label || ''
       const required = items.some((item) => requiredOf(item, rawText(item.closest('label')) || rawGroupLabel))
+      const invalid = items.some((item) => invalidOf(item))
       fields.push({
         id: `radio_group_${radioGroupCounter}`,
         kind: 'radio',
         label: niceLabel(rawGroupLabel),
         name,
         required,
+        invalid,
         options,
         currentValue: current
       })
       radioGroupCounter += 1
     }
 
-    const checkboxes = [...root.querySelectorAll('input[type="checkbox"]')].filter((el) => !el.disabled && visible(el))
+    const customRadios = [...root.querySelectorAll('[role="radio"]')].filter((el) => {
+      if (['INPUT'].includes(el.tagName)) return false
+      if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false
+      return visible(el)
+    })
+    const customRadioGroups = new Map()
+    for (const radio of customRadios) {
+      const key = radio.closest('[role="radiogroup"], fieldset, .form-group, .form-element, .field, .fb-dash-form-element, .jobs-easy-apply-form-element, [data-test-form-element], .ant-form-item') || root
+      if (!customRadioGroups.has(key)) customRadioGroups.set(key, [])
+      customRadioGroups.get(key).push(radio)
+    }
+    for (const [container, items] of customRadioGroups) {
+      const groupEl = container.matches('[role="radiogroup"]') ? container : (container.querySelector('[role="radiogroup"]') || container)
+      let rawGroupLabel = groupEl.getAttribute('aria-label') || ''
+      if (!rawGroupLabel && groupEl.getAttribute('aria-labelledby')) {
+        rawGroupLabel = groupEl.getAttribute('aria-labelledby').split(/\s+/).map((id) => rawText(document.getElementById(id))).filter(Boolean).join(' ')
+      }
+      if (!rawGroupLabel) {
+        const preferred = container.querySelector('legend, .form-label, .field-label, .question-label, .fb-dash-form-element__label, .jobs-easy-apply-form-element__label, [data-test-form-element-label], [class*="label" i]')
+        if (preferred && !preferred.contains(items[0])) rawGroupLabel = rawText(preferred)
+      }
+      if (!rawGroupLabel) rawGroupLabel = items[0].getAttribute('aria-label') || 'Choose an option'
+      const options = items.map((radio, index) => {
+        const id = `custom_radio_${radioGroupCounter}_${index}`
+        radio.setAttribute('data-ja-id', id)
+        return { id, value: radio.getAttribute('data-value') || clean(radio.innerText) || `Option ${index + 1}`, label: clean(radio.innerText || radio.getAttribute('aria-label') || `Option ${index + 1}`), checked: radio.getAttribute('aria-checked') === 'true' }
+      })
+      if (!options.length) continue
+      const current = options.find((option) => option.checked)?.label || ''
+      fields.push({
+        id: `custom_radio_group_${radioGroupCounter}`,
+        kind: 'radio',
+        label: niceLabel(rawGroupLabel),
+        name: `custom_${radioGroupCounter}`,
+        required: requiredOf(items[0], rawGroupLabel),
+        invalid: items.some((item) => invalidOf(item)),
+        options,
+        currentValue: current
+      })
+      radioGroupCounter += 1
+    }
+
+    const checkboxes = [...root.querySelectorAll('input[type="checkbox"], [role="checkbox"]')].filter((el) => {
+      if (!['INPUT'].includes(el.tagName) && el.getAttribute('aria-checked') === 'true') return false
+      return !el.disabled && el.getAttribute('aria-disabled') !== 'true' && visible(el)
+    })
     checkboxes.forEach((el) => {
       const id = `checkbox_${counter++}`
       el.setAttribute('data-ja-id', id)
       const rawLabel = labelOf(el)
       const label = niceLabel(rawLabel)
       if (!label) return
+      const checked = el.tagName === 'INPUT' ? el.checked : el.getAttribute('aria-checked') === 'true'
       fields.push({
         id,
         kind: 'checkbox',
         label,
         required: requiredOf(el, rawLabel),
-        checked: el.checked
+        invalid: invalidOf(el),
+        checked
       })
     })
 
@@ -439,6 +582,7 @@ export async function scanFields(page, rootHint = null) {
         name: el.name || '',
         label: niceLabel(rawLabel) || 'Select an option',
         required: requiredOf(el, rawLabel),
+        invalid: invalidOf(el),
         options,
         currentValue: placeholder ? '' : el.value,
         selectedLabel: selected?.label || ''
@@ -462,6 +606,7 @@ export async function scanFields(page, rootHint = null) {
         kind: 'combobox',
         label: niceLabel(rawLabel) || 'Select an option',
         required: requiredOf(el, rawLabel),
+        invalid: invalidOf(el),
         currentValue: placeholder ? '' : text,
         displayValue: text
       })
@@ -492,8 +637,32 @@ export async function scanFields(page, rootHint = null) {
         placeholder: clean(el.getAttribute('placeholder')),
         name: clean(el.getAttribute('name')),
         required: requiredOf(el, rawLabel),
+        invalid: invalidOf(el),
         currentValue: value,
         maxLength: el.maxLength > 0 ? el.maxLength : 0
+      })
+    })
+
+    const editableEls = [...root.querySelectorAll('[contenteditable="true"], [contenteditable=""]')].filter((el) => {
+      if (!visible(el) || el.getAttribute('aria-disabled') === 'true') return false
+      if (el.parentElement?.closest('[contenteditable="true"], [contenteditable=""]')) return false
+      return true
+    })
+    editableEls.forEach((el) => {
+      const id = `editable_${counter++}`
+      el.setAttribute('data-ja-id', id)
+      const rawLabel = labelOf(el)
+      const label = niceLabel(rawLabel) || clean(el.getAttribute('data-placeholder')) || 'Field'
+      fields.push({
+        id,
+        kind: 'text',
+        contentEditable: true,
+        inputType: el.getAttribute('role') === 'textbox' ? 'textbox' : 'contenteditable',
+        label,
+        required: requiredOf(el, rawLabel),
+        invalid: invalidOf(el),
+        currentValue: clean(el.innerText),
+        maxLength: Number(el.getAttribute('maxlength')) || 0
       })
     })
 
@@ -748,12 +917,7 @@ async function applyComboboxAnswer(page, field, value) {
   if (!wanted.trim()) return false
   const current = cleanText(await locator.innerText().catch(() => ''))
   if (current && normalizeText(current) === normalizeText(wanted)) return true
-  await locator.scrollIntoViewIfNeeded().catch(() => undefined)
-  await locator.click({ timeout: 8000 }).catch(async () => {
-    await locator.evaluate((el) => el.click()).catch(() => undefined)
-  })
-  await page.waitForTimeout(450)
-  const options = await page.evaluate(() => {
+  const collectOptions = () => page.evaluate(() => {
     const clean = (value) => String(value ?? '').replace(/\s+/g, ' ').trim()
     const visible = (el) => {
       const rect = el.getBoundingClientRect()
@@ -763,11 +927,25 @@ async function applyComboboxAnswer(page, field, value) {
     document.querySelectorAll('[data-ja-option]').forEach((el) => el.removeAttribute('data-ja-option'))
     return [...document.querySelectorAll('[role="option"]')].filter(visible).map((el, index) => {
       el.setAttribute('data-ja-option', String(index))
-      return { index: String(index), label: clean(el.innerText) }
+      return { index: String(index), label: clean(el.innerText || el.getAttribute('aria-label') || '') }
     }).filter((option) => option.label)
   }).catch(() => [])
+  await locator.scrollIntoViewIfNeeded().catch(() => undefined)
+  await locator.click({ timeout: 8000 }).catch(async () => {
+    await locator.evaluate((el) => el.click()).catch(() => undefined)
+  })
+  await page.waitForTimeout(450)
+  let options = await collectOptions()
   if (!options.length) {
-    await page.keyboard.press('Escape').catch(() => undefined)
+    const input = locator.locator('input').first()
+    const typeTarget = (await input.count().catch(() => 0)) ? input : locator
+    await typeTarget.click({ timeout: 3000 }).catch(() => undefined)
+    await typeTarget.pressSequentially?.(wanted.slice(0, 40), { delay: 25 }).catch(() => undefined)
+    await page.waitForTimeout(650)
+    options = await collectOptions()
+  }
+  if (!options.length) {
+    await locator.press('Escape').catch(() => page.keyboard.press('Escape').catch(() => undefined))
     return false
   }
   let match = pickOption(options, wanted)
@@ -776,7 +954,15 @@ async function applyComboboxAnswer(page, field, value) {
     if (notListed) match = notListed
   }
   if (!match) {
-    await page.keyboard.press('Escape').catch(() => undefined)
+    const query = normalizeText(wanted)
+    const partial = options.filter((option) => {
+      const label = normalizeText(option.label)
+      return query && label && (label.includes(query.slice(0, 8)) || query.includes(label.slice(0, 8)))
+    })
+    if (partial.length === 1) match = partial[0]
+  }
+  if (!match) {
+    await locator.press('Escape').catch(() => page.keyboard.press('Escape').catch(() => undefined))
     await page.waitForTimeout(200)
     return false
   }
@@ -801,6 +987,25 @@ async function applyAnswer(page, field, value) {
       await locator.fill(text, { timeout: 8000 })
       return true
     } catch {
+      if (field.contentEditable) {
+        try {
+          await locator.click({ timeout: 5000 })
+          await locator.evaluate((el) => {
+            if (el.isContentEditable) {
+              el.focus()
+              const range = document.createRange()
+              range.selectNodeContents(el)
+              const selection = window.getSelection()
+              selection?.removeAllRanges()
+              selection?.addRange(range)
+            }
+          })
+          await page.keyboard.type(text)
+          return true
+        } catch {
+          return false
+        }
+      }
       return false
     }
   }
@@ -842,7 +1047,7 @@ async function applyAnswer(page, field, value) {
 }
 
 export async function fillFormFields(page, fields, opts) {
-  const { profile, settings, model, askUser, signal, log = () => {}, screenshot = null, job = null } = opts
+  const { profile, settings, model, askUser, signal, log = () => {}, screenshot = null, job = null, formErrors = '', forceRefill = false } = opts
   const pending = []
   const separateCountryCode = hasSeparateCountryCode(fields)
   for (const field of fields) {
@@ -851,11 +1056,12 @@ export async function fillFormFields(page, fields, opts) {
     if (field.kind === 'checkbox' && !field.required && !CONSENT_RE.test(normalizeText(field.label))) continue
 
     const raw = mapFieldFromProfile(field, profile, job, { separateCountryCode })
-    const prefilled = field.kind === 'text'
+    const retryField = forceRefill || Boolean(field.invalid)
+    const prefilled = !retryField && (field.kind === 'text'
       ? Boolean(String(field.currentValue || '').trim())
       : (field.kind === 'select' || field.kind === 'radio' || field.kind === 'combobox')
         ? Boolean(field.currentValue)
-        : false
+        : false)
     if (prefilled) {
       if ((field.kind === 'radio' || field.kind === 'select' || field.kind === 'combobox') && raw !== null && raw !== undefined && String(raw).trim() !== '') {
         let value = raw
@@ -902,7 +1108,7 @@ export async function fillFormFields(page, fields, opts) {
     log(`Asking local model ${model} to answer ${llmFields.length} field(s).`)
     let llmAnswers = {}
     try {
-      llmAnswers = await answerFormFields({ settings, model, profile, fields: llmFields, signal })
+      llmAnswers = await answerFormFields({ settings, model, profile, fields: llmFields, signal, formErrors })
     } catch (error) {
       if (signal?.aborted) throw error
       log(`Local model could not answer fields: ${error.message}`)
@@ -1024,7 +1230,7 @@ export async function findActionButton(page, rootHint = null) {
         for (const el of document.querySelectorAll(selector)) {
           if (seen.has(el) || !visible(el)) continue
           seen.add(el)
-          const inputs = [...el.querySelectorAll('input:not([type="hidden"]), textarea, select')].filter(visible)
+          const inputs = [...el.querySelectorAll('input:not([type="hidden"]), textarea, select, [role="combobox"], [contenteditable="true"]')].filter(visible)
           if (!inputs.length) continue
           let score = inputs.length
           if (el.querySelector('input[type="file"]')) score += 4
@@ -1044,12 +1250,13 @@ export async function findActionButton(page, rootHint = null) {
       root = dialogs.length ? dialogs[dialogs.length - 1] : document.body
     }
     document.querySelectorAll('[data-ja-action]').forEach((el) => el.removeAttribute('data-ja-action'))
-    const exclude = /^(cancel|close|dismiss|back|previous|save( and continue later)?|upload|choose file|add|remove|edit|delete|skip|not now|later|apply with linkedin|autofill)/i
+    const exclude = /^(cancel|close|dismiss|back|previous|save( and continue later)?$|upload|choose file|add|remove|edit|delete|skip|not now|later|apply with linkedin|apply filters?|filter|search|sign in|log in|login|sign up|register|create account)$/i
     const classify = (text) => {
-      if (/^submit( (your )?application)?$|^send application$|^finish$|^complete application$|^submit profile$/i.test(text) || /submit (?:your )?application/i.test(text)) return 'submit'
-      if (/^review( and submit| (your )?application)?$/i.test(text)) return 'review'
-      if (/^(next|next step|continue|continue to next step|proceed|save and continue|save & continue)$/i.test(text)) return 'next'
-      if (/^(easy apply|apply|apply now|apply with naukri|apply with resume|apply with indeed|quick apply|i['’]?m interested|start application)$/i.test(text)) return 'apply'
+      const value = clean(text).replace(/\s*[→›>]+\s*$/, '')
+      if (/^submit( (your )?application)?$|^send application$|^finish( application)?$|^complete( your)? application$|^submit profile$/i.test(value) || /submit (?:your )?application/i.test(value)) return 'submit'
+      if (/^review( and submit| & submit| (your )?application)?$/i.test(value) || /^review (?:and|&) submit/i.test(value)) return 'review'
+      if (/^(next|next step|next step →|continue|continue to next step|proceed|save and continue|save & continue|save and proceed|autofill with resume|use my resume|use saved resume|import resume)$/i.test(value)) return 'next'
+      if (/^(easy apply|apply|apply now|apply for this job|apply for this position|apply to this job|apply on company (?:website|site)|apply on company site|apply with naukri|apply with resume|apply with indeed|quick apply|i['’]?m interested|start application|begin application)$/i.test(value)) return 'apply'
       return 'unknown'
     }
     const order = { submit: 1, review: 2, next: 3, apply: 4, unknown: 5 }
@@ -1057,7 +1264,7 @@ export async function findActionButton(page, rootHint = null) {
       const candidates = [...scope.querySelectorAll('button, [role="button"], input[type="submit"], input[type="button"], a')]
         .filter((el) => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true')
         .map((el) => {
-          const text = clean(el.innerText || el.value || el.getAttribute('aria-label') || '')
+          const text = clean(el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('title') || '')
           return { el, text }
         })
         .filter(({ text }) => text && text.length <= 60)
@@ -1090,7 +1297,7 @@ export async function clickAction(page, action) {
 
 export async function applicationComplete(page) {
   const text = await page.locator('body').innerText({ timeout: 5000 }).catch(() => '')
-  return /application (?:was |has been )?(?:sent|submitted|received)|your application (?:was |has been )?(?:sent|submitted|received|completed)|thank(?:s| you) for applying|application submitted successfully|application successfully submitted|successfully submitted (?:your )?application|form submitted successfully|applied successfully|successfully applied|application sent successfully|application received|applied to\s+["“”']/i.test(text)
+  return /application (?:was |has been )?(?:sent|submitted|received|completed)|your application (?:was |has been )?(?:sent|submitted|received|completed)|thank(?:s| you) for applying|application submitted successfully|application successfully submitted|successfully submitted (?:your )?application|form submitted successfully|applied successfully|successfully applied|application sent successfully|application received|we(?:'ve| have) received your application|application (?:is )?complete|you(?:'ve| have) (?:already )?applied|already applied (?:to|for|on)|applied to\s+["“”']/i.test(text)
 }
 
 async function applyDialogOpen(page) {
@@ -1124,6 +1331,115 @@ async function errorText(page) {
   }).catch(() => '')
 }
 
+const guardedPages = new WeakSet()
+
+function attachPageGuards(page) {
+  if (!page || guardedPages.has(page) || typeof page.on !== 'function') return
+  guardedPages.add(page)
+  page.on('dialog', async (dialog) => {
+    try {
+      await dialog.accept()
+    } catch {}
+  })
+}
+
+async function clickAndAdopt(page, clickFn, waitMs, log = () => {}) {
+  attachPageGuards(page)
+  const context = typeof page.context === 'function' ? page.context() : null
+  const known = context ? new Set(context.pages()) : new Set()
+  let popupPromise = Promise.resolve(null)
+  if (typeof page.waitForEvent === 'function') {
+    popupPromise = page.waitForEvent('popup', { timeout: waitMs }).catch(() => null)
+  }
+  await clickFn()
+  await page.waitForTimeout(650).catch(() => undefined)
+  const popup = await popupPromise
+  let target = page
+  if (popup && !popup.isClosed()) {
+    target = popup
+  } else if (context) {
+    const fresh = context.pages().filter((candidate) => !candidate.isClosed() && !known.has(candidate))
+    if (fresh.length) target = fresh[fresh.length - 1]
+  }
+  attachPageGuards(target)
+  if (target !== page) log('Switched to the newly opened tab.')
+  await target.waitForLoadState?.('domcontentloaded', { timeout: 10000 }).catch(() => undefined)
+  return target
+}
+
+const UNSAFE_SMART_ACTION_RE = /\b(submit|send application|withdraw|delete|remove|cancel|decline|reject|skip|back|previous|log ?out|sign ?out|sign ?in|log ?in|sign ?up|register|create account|new account|pay|purchase|checkout|home|dashboard|apply filters?|filter)\b/i
+const SAFE_SMART_ACTION_RE = /(apply|continue|next|proceed|start|begin|review|autofill|resume|import|save|accept|allow|agree|got it|understood|ok|upload|attach|fill|complete|open|view application|show|expand|more)/i
+
+async function trySmartAction(page, { settings, model, job, log = () => {}, signal }) {
+  const snapshot = await page.evaluate(() => {
+    const clean = (value) => String(value ?? '').replace(/\s+/g, ' ').trim()
+    const visible = (el) => {
+      if (!el) return false
+      const rect = el.getBoundingClientRect()
+      if (rect.width === 0 || rect.height === 0) return false
+      const style = window.getComputedStyle(el)
+      return style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0'
+    }
+    document.querySelectorAll('[data-ja-smart]').forEach((el) => el.removeAttribute('data-ja-smart'))
+    const nodes = [...document.querySelectorAll('button, [role="button"], a[href], input[type="button"], input[type="submit"], [role="menuitem"], [role="tab"]')]
+      .filter((el) => visible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true')
+    const controls = []
+    const seen = new Set()
+    for (const el of nodes) {
+      const label = clean(el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('title') || '')
+      if (!label || label.length > 80) continue
+      const href = el.tagName === 'A' ? clean(el.getAttribute('href') || '').slice(0, 120) : ''
+      const key = `${label}|${el.tagName}|${href}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      const id = String(controls.length)
+      el.setAttribute('data-ja-smart', id)
+      controls.push({ id, label, tag: el.tagName.toLowerCase(), href: href || undefined })
+      if (controls.length >= 35) break
+    }
+    const errors = [...document.querySelectorAll('[role="alert"], .error, .error-message, .field-error, .validation-error')]
+      .map((el) => clean(el.innerText))
+      .filter(Boolean)
+      .slice(0, 3)
+      .join(' | ')
+    return {
+      title: clean(document.title).slice(0, 200),
+      url: location.href.slice(0, 300),
+      text: clean(document.body?.innerText || '').slice(0, 3500),
+      errors: errors.slice(0, 600),
+      controls
+    }
+  }).catch(() => null)
+  if (!snapshot || !snapshot.controls.length) return { clicked: false, page, reason: 'No candidate controls found.' }
+  let planned
+  try {
+    planned = await planPageAction({ settings, model, job, snapshot, signal })
+  } catch (error) {
+    if (signal?.aborted) throw new RunStoppedError('Run stopped')
+    log(`Smart page planner unavailable: ${error.message}`)
+    return { clicked: false, page, reason: error.message }
+  }
+  const actionId = String(planned.actionId || '').trim()
+  if (!actionId) return { clicked: false, page, reason: planned.reason || 'The model found no safe action.' }
+  const control = snapshot.controls.find((item) => String(item.id) === actionId)
+  if (!control) return { clicked: false, page, reason: `Ignored unknown control id "${actionId}".` }
+  const label = cleanText(control.label)
+  if (UNSAFE_SMART_ACTION_RE.test(label) || !SAFE_SMART_ACTION_RE.test(label)) {
+    log(`Smart page planner suggested unsafe control "${label}"; ignored.`)
+    return { clicked: false, page, reason: `Unsafe action "${label}" rejected.` }
+  }
+  const locator = page.locator(`[data-ja-smart="${actionId}"]`).first()
+  if (!(await locator.isVisible().catch(() => false))) return { clicked: false, page, reason: 'Chosen control disappeared.' }
+  log(`Smart fallback: choosing "${label}"${planned.reason ? ` (${planned.reason})` : ''}.`)
+  const target = await clickAndAdopt(page, async () => {
+    await locator.scrollIntoViewIfNeeded().catch(() => undefined)
+    await locator.click({ timeout: 8000 }).catch(async () => {
+      await locator.evaluate((el) => el.click()).catch(() => undefined)
+    })
+  }, 2500, log)
+  return { clicked: true, page: target, reason: planned.reason || '' }
+}
+
 export async function completeApplicationFlow(page, opts) {
   const {
     profile,
@@ -1147,10 +1463,18 @@ export async function completeApplicationFlow(page, opts) {
   let loginAttempts = 0
   let applyClicks = 0
   let lastApplyUrl = ''
-  const maxSteps = 14
+  let validationRetries = 0
+  let smartRetries = 0
+  let pendingFormErrors = ''
+  let forceRefillNext = false
+  const maxSteps = 16
+  attachPageGuards(page)
 
   for (let step = 0; step < maxSteps; step += 1) {
     if (signal?.aborted) throw new RunStoppedError('Run stopped')
+    if (await dismissObstructions(page, log).catch(() => false)) {
+      await page.waitForTimeout(350).catch(() => undefined)
+    }
     const gate = await loginGateInfo(page)
     if (gate.active) {
       if (loginAttempts >= 3) {
@@ -1191,13 +1515,10 @@ export async function completeApplicationFlow(page, opts) {
         throw new ManualActionError('The portal kept showing an "Apply" button without opening an application form.')
       }
       log(`Step ${step + 1}: apply button "${earlyAction.text}"`)
-      const popupPromise = page.waitForEvent('popup', { timeout: 3500 }).catch(() => null)
-      await clickAction(page, earlyAction)
-      const popup = await popupPromise
-      await page.waitForTimeout(1200).catch(() => undefined)
-      if (popup && !popup.isClosed()) {
-        await popup.waitForLoadState('domcontentloaded', { timeout: 10000 }).catch(() => undefined)
-        page = popup
+      page = await clickAndAdopt(page, () => clickAction(page, earlyAction), 2800, log)
+      await page.waitForTimeout(1000).catch(() => undefined)
+      if (page.isClosed()) {
+        throw new ManualActionError('The job page closed when opening the application.')
       }
       await page.waitForLoadState('domcontentloaded', { timeout: 6000 }).catch(() => undefined)
       continue
@@ -1220,6 +1541,7 @@ export async function completeApplicationFlow(page, opts) {
     }
 
     if (fields.filter((field) => field.kind !== 'file').length) {
+      const errorsBefore = cleanText(await errorText(page).catch(() => ''))
       const result = await fillFormFields(page, fields, {
         profile,
         settings,
@@ -1228,8 +1550,12 @@ export async function completeApplicationFlow(page, opts) {
         signal,
         log,
         screenshot,
-        job
+        job,
+        formErrors: pendingFormErrors || errorsBefore,
+        forceRefill: forceRefillNext
       })
+      pendingFormErrors = ''
+      forceRefillNext = false
       if (result.filled.length) {
         log(`Filled ${result.filled.length} field(s): ${result.filled.slice(0, 6).join(', ')}`)
         await page.waitForTimeout(350)
@@ -1249,6 +1575,25 @@ export async function completeApplicationFlow(page, opts) {
       }
       action = await findActionButton(page, rootHint)
       if (!action) {
+        if (smartRetries < 3) {
+          smartRetries += 1
+          const smart = await trySmartAction(page, { settings, model, job, log, signal })
+          if (smart.clicked) {
+            page = smart.page
+            await page.waitForTimeout(800).catch(() => undefined)
+            if (page.isClosed()) {
+              return { status: 'applied', verified: false, note: 'The application window closed after a smart action.', step }
+            }
+            const afterSmartBlock = await detectManualBlock(page)
+            if (afterSmartBlock.blocked) throw new ManualActionError(afterSmartBlock.reason)
+            if (await applicationComplete(page)) {
+              return { status: 'applied', verified: true, note: 'Submission confirmed', step }
+            }
+            lastFingerprint = ''
+            stalled = 0
+            continue
+          }
+        }
         const shot = screenshot ? await screenshot(page, `no-action-${platform}`) : null
         return {
           status: 'needs_attention',
@@ -1264,6 +1609,26 @@ export async function completeApplicationFlow(page, opts) {
     if (action.kind === 'next' && nonFileFieldCount === 0 && !uploaded) {
       noFormNext += 1
       if (noFormNext >= 4) {
+        if (smartRetries < 3) {
+          smartRetries += 1
+          const smart = await trySmartAction(page, { settings, model, job, log, signal })
+          if (smart.clicked) {
+            page = smart.page
+            await page.waitForTimeout(800).catch(() => undefined)
+            if (page.isClosed()) {
+              return { status: 'applied', verified: false, note: 'The application window closed after a smart action.', step }
+            }
+            const afterSmartBlock = await detectManualBlock(page)
+            if (afterSmartBlock.blocked) throw new ManualActionError(afterSmartBlock.reason)
+            if (await applicationComplete(page)) {
+              return { status: 'applied', verified: true, note: 'Submission confirmed', step }
+            }
+            noFormNext = 0
+            lastFingerprint = ''
+            stalled = 0
+            continue
+          }
+        }
         throw new ManualActionError('The portal did not show an application form after repeated "Next" clicks.')
       }
     } else {
@@ -1287,16 +1652,16 @@ export async function completeApplicationFlow(page, opts) {
       }
       const beforeFingerprint = await stepFingerprint(page).catch(() => '')
       const beforeUrl = page.url()
-      await clickAction(page, action)
+      page = await clickAndAdopt(page, () => clickAction(page, action), 2500, log)
       if (page.isClosed()) {
         return { status: 'applied', verified: false, note: 'Submit clicked and the application window closed.', step }
       }
-      await page.waitForTimeout(1200).catch(() => undefined)
+      await page.waitForTimeout(1500).catch(() => undefined)
       if (page.isClosed()) {
         return { status: 'applied', verified: false, note: 'Submit clicked and the application window closed.', step }
       }
       await page.waitForLoadState('domcontentloaded', { timeout: 6000 }).catch(() => undefined)
-      await page.waitForTimeout(2000).catch(() => undefined)
+      await page.waitForTimeout(1200).catch(() => undefined)
       if (page.isClosed()) {
         return { status: 'applied', verified: false, note: 'Submit clicked and the application window closed.', step }
       }
@@ -1313,6 +1678,15 @@ export async function completeApplicationFlow(page, opts) {
       const sameSubmit = Boolean(remaining && remaining.kind === 'submit' && cleanText(remaining.text) === cleanText(action.text))
       const afterFingerprint = await stepFingerprint(page).catch(() => '')
       if (stillOpen || sameSubmit) {
+        if (validationRetries < 2 && errors) {
+          validationRetries += 1
+          pendingFormErrors = cleanText(errors)
+          forceRefillNext = true
+          stalled = 0
+          lastFingerprint = ''
+          log(`Validation message after submit (${pendingFormErrors || 'invalid fields'}); re-answering affected fields.`)
+          continue
+        }
         return {
           status: 'needs_attention',
           verified: false,
@@ -1340,8 +1714,7 @@ export async function completeApplicationFlow(page, opts) {
     }
 
     const fingerprint = await stepFingerprint(page)
-    await clickAction(page, action)
-    await page.waitForTimeout(1400).catch(() => undefined)
+    page = await clickAndAdopt(page, () => clickAction(page, action), 1000, log)
     if (page.isClosed()) {
       return { status: 'applied', verified: false, note: 'The application window closed.', step }
     }
@@ -1356,18 +1729,50 @@ export async function completeApplicationFlow(page, opts) {
       return { status: 'applied', verified: true, note: 'Submission confirmed', step }
     }
     const nextFingerprint = await stepFingerprint(page)
-    if (nextFingerprint === fingerprint && fingerprint === lastFingerprint) {
-      stalled += 1
-    } else if (nextFingerprint === fingerprint) {
+    const errorsAfter = cleanText(await errorText(page).catch(() => ''))
+    if (nextFingerprint === fingerprint) {
       stalled += 1
     } else {
       stalled = 0
+      validationRetries = 0
+      smartRetries = 0
     }
     lastFingerprint = nextFingerprint
+    let invalidNow = false
+    if (stalled >= 1 && !errorsAfter) {
+      const postScan = await scanFields(page, rootHint).catch(() => ({ fields: [] }))
+      invalidNow = (postScan.fields || []).some((field) => field.invalid)
+    }
+    if (stalled >= 1 && (errorsAfter || invalidNow) && validationRetries < 2) {
+      validationRetries += 1
+      pendingFormErrors = errorsAfter
+      forceRefillNext = true
+      stalled = 0
+      log(`Validation message (${errorsAfter || 'invalid fields'}); re-answering affected fields.`)
+      continue
+    }
     if (stalled >= 2) {
-      const errors = await errorText(page)
+      if (smartRetries < 3) {
+        smartRetries += 1
+        const smart = await trySmartAction(page, { settings, model, job, log, signal })
+        if (smart.clicked) {
+          page = smart.page
+          await page.waitForTimeout(800).catch(() => undefined)
+          if (page.isClosed()) {
+            return { status: 'applied', verified: false, note: 'The application window closed after a smart action.', step }
+          }
+          const afterSmartBlock = await detectManualBlock(page)
+          if (afterSmartBlock.blocked) throw new ManualActionError(afterSmartBlock.reason)
+          if (await applicationComplete(page)) {
+            return { status: 'applied', verified: true, note: 'Submission confirmed', step }
+          }
+          lastFingerprint = ''
+          stalled = 0
+          continue
+        }
+      }
       throw new ManualActionError(
-        `The form did not advance after clicking "${action.text}".${errors ? ` Page message: ${errors}` : ''}`
+        `The form did not advance after clicking "${action.text}".${errorsAfter ? ` Page message: ${errorsAfter}` : ''}`
       )
     }
   }

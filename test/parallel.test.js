@@ -187,12 +187,21 @@ test('run manager processes jobs with a parallel worker pool and skips Coforge',
       saveNow() {},
       flush() {}
     }
+    let closedTabs = 0
     const browser = {
       async checkPlatformLogin() {
         return { platform: 'linkedin', loggedIn: true, reason: 'Session active', checkedAt: new Date().toISOString() }
       },
       async newPage() {
-        return { isClosed: () => false, close: async () => undefined }
+        let closed = false
+        return {
+          isClosed: () => closed,
+          close: async () => {
+            if (!closed) closedTabs += 1
+            closed = true
+          },
+          on: () => undefined
+        }
       },
       async fileExists() {
         return false
@@ -227,6 +236,11 @@ test('run manager processes jobs with a parallel worker pool and skips Coforge',
     assert.equal(state.jobs.filter((job) => job.externalId.startsWith('cof')).length, 0)
     assert.ok(store.logs.some((line) => line.includes('Skipped 2 job(s) from Coforge Limited')))
     assert.ok(store.logs.some((line) => line.includes('Launching 10 parallel agent(s)')))
+    assert.ok(closedTabs >= 10, `expected applied job tabs to close, closed ${closedTabs}`)
+    assert.equal(
+      store.logs.filter((line) => line.includes('closed application tab after successful submission')).length,
+      10
+    )
   } finally {
     adapters.linkedin = originalAdapter
     await new Promise((resolve) => llm.close(resolve))

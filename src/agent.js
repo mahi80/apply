@@ -641,6 +641,16 @@ export class RunManager {
           }
         }
         if (signal.aborted) break
+        if (outcome?.status === 'applied') {
+          const closing = [...ownedPages]
+          ownedPages.clear()
+          for (const owned of closing) {
+            active.pages?.delete(owned)
+            await owned.close().catch(() => undefined)
+          }
+          page = null
+          this.log('info', `Agent ${workerId}: closed application tab after successful submission.`)
+        }
         if (env.processed < config.maxJobs && outcome?.status !== 'failed' && !env.llmError) {
           const waitMs = randomBetween(config.delayMinMs, config.delayMaxMs)
           this.log('info', `Agent ${workerId} waiting ${Math.round(waitMs / 1000)}s before the next job (gentle pacing)...`)
